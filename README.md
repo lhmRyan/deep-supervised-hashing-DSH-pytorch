@@ -78,3 +78,86 @@ python -m unittest discover -s tests -v
 ```
 
 论文：Haomiao Liu, Ruiping Wang, Shiguang Shan, Xilin Chen. *Deep Supervised Hashing for Fast Image Retrieval*. CVPR 2016.
+
+---
+
+## English Version
+
+This project is a PyTorch port of the [original Caffe DSH repository](https://github.com/lhmRyan/deep-supervised-hashing-DSH) at commit `631901f82e2ab031fbac33f914a5b08ef8e21d57`. It supports training on CIFAR-10 and NUS-WIDE, fine-tuning for a different hash length, extracting hash codes, and evaluating retrieval by Hamming distance. You do not need to build Caffe, create LMDB databases, or run MATLAB.
+
+### Installation
+
+Run the following commands from the project directory (Python 3.10 or later is recommended):
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+```
+
+For a CPU-only setup, you can first run `python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu`, then install the remaining dependencies. The device is selected automatically by default; use `--device cpu` or `--device cuda:0` to specify one. On CPU, use `--threads 4` to limit the number of threads, or try `--channels-last` to speed up convolutions.
+
+### CIFAR-10
+
+```bash
+# Train a 12-bit model. Omit --download if you already have torchvision's CIFAR-10 data.
+python -m dsh train --dataset cifar10 --root data --download --output runs/cifar12.pt
+
+# Extract real-valued outputs and binary hash codes for the test set.
+python -m dsh extract --checkpoint runs/cifar12.pt --root data --output runs/cifar_test.npz
+
+# Evaluate retrieval within the test set, excluding each query image itself.
+python -m dsh eval --query runs/cifar_test.npz --exclude-self --output runs/cifar_metrics.json
+
+# Reuse the feature layers from an existing model and fine-tune with a new 24-bit hash layer.
+python -m dsh train --dataset cifar10 --root data --init runs/cifar12.pt \
+  --bits 24 --output runs/cifar24.pt
+```
+
+To check that the training command works, add `--steps 5 --batch-size 16 --log-every 1`. The original LMDB pipeline forms batches in dataset order. To use the optional online class-balanced sampling from the original repository, add `--balance-classes 10`. For example, with the default batch size of 200, each batch contains 20 images per class. If you already have JPG files and a single-label manifest, use `--train-list` for training or `--list` for extraction. Each line has the format `relative_image_path class_id`.
+
+#### Full training on an NVIDIA GPU with the original configuration
+
+Use the [PyTorch installation page](https://pytorch.org/get-started/locally/) to choose a CUDA build, and check that `python -c "import torch; print(torch.cuda.is_available())"` prints `True`. Then run this command from the project root:
+
+```text
+python train_cifar10_full_gpu.py --gpu 0
+```
+
+The script uses the official 50,000/10,000 split and trains a 12-bit model from random initialization for 70,000 steps (280 epochs), with 200 images per batch. The initial learning rate is `0.001` and is divided by 10 after the 60,000th and 65,000th updates. Every 2,000 steps, the script computes test loss over 100 batches of 100 images each. It saves a checkpoint every 10,000 steps. After training, it exports the test set hash codes and reports retrieval metrics both with self-matches included (as in the original repository) and with them excluded. Outputs are saved to `runs/cifar10_full_gpu`. Use `--data` to point to an existing dataset directory and `--no-download` to disable downloads. The script exits if the specified GPU is unavailable.
+
+To query the training set with test images, extract the training set codes as well and pass both files to the evaluation command:
+
+```bash
+python -m dsh extract --checkpoint runs/cifar12.pt --root data --split train --output runs/cifar_train.npz
+python -m dsh eval --query runs/cifar_test.npz --database runs/cifar_train.npz
+```
+
+### NUS-WIDE
+
+Prepare the images and the upstream `NUS/train.txt` and `NUS/test.txt` manifests. Each line contains an image path followed by 21 binary labels (`0` or `1`). Image paths are relative to the corresponding `--root` directory. The images are not included in this project.
+
+```bash
+git clone https://github.com/lhmRyan/deep-supervised-hashing-DSH.git dsh-caffe
+python -m dsh train --dataset nuswide --root /path/to/NUS/Train \
+  --train-list dsh-caffe/NUS/train.txt --output runs/nus12.pt
+python -m dsh extract --checkpoint runs/nus12.pt --root /path/to/NUS/Test \
+  --list dsh-caffe/NUS/test.txt --output runs/nus_test.npz
+python -m dsh eval --query runs/nus_test.npz --exclude-self
+```
+
+On CIFAR-10, positive pairs belong to the same class. On NUS-WIDE, positive pairs share at least one label. NUS-WIDE uses 12 bits by default, following the upstream training configuration. The original MATLAB example sets `nbit = 128`, which differs from that configuration. The extraction command reads the bit length from the checkpoint. To train a 128-bit model, pass `--bits 128`.
+
+### Compatibility with the original Caffe implementation
+
+- The network retains three convolutional layers, pooling with partial windows at the boundaries, spatial local response normalization (LRN), a 500-dimensional fully connected layer, and a linear hash layer. The default loss margin is `2 × bits`, and the quantization penalty weight is `0.01`. The port preserves the original Caffe gradient scaling and subgradients at boundary points. Use `--autograd-loss` to differentiate the forward loss formula directly.
+- The original per-pixel means have been converted and are included in the project. The official CIFAR data preserves the original binary converter's RGB channel order; the image manifest pipeline uses BGR. NUS-WIDE images are resized to 64×64, but Pillow handles decoding and resizing, so pixel values can differ slightly from Caffe/OpenCV. The random number sequences also differ from Caffe's.
+- The default training schedules run for 70,000 steps on CIFAR-10 and 150,000 on NUS-WIDE. Fine-tuning defaults to 30,000 steps and applies a learning rate multiplier to the new hash layer. The `.pt` checkpoints save model parameters for extraction or for initializing a new fine-tuning run. They do not directly load older `.caffemodel` files or restore optimizer state.
+- Each `.npz` file contains `codes` (real-valued outputs), `binary` (0/1 codes, with zero mapped to 1), and `labels`. Use `extract --legacy-dir <directory>` to also export `code.dat` and `label.dat` for the original MATLAB scripts.
+- Evaluation reports mAP over the full ranking, Precision@K, and precision at fixed recall points. Tied distances are ordered by database order, and queries with no relevant items receive a score of zero. Single-file evaluation includes each query image itself by default, as in the upstream `test_map.m`. Use `--exclude-self` to evaluate without self-matches.
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+Paper: Haomiao Liu, Ruiping Wang, Shiguang Shan, and Xilin Chen. *Deep Supervised Hashing for Fast Image Retrieval*. CVPR 2016.
